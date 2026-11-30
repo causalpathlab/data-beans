@@ -226,8 +226,8 @@ pub fn sample_reference_counts(
     let batch_centre = batch_centre(programs.batch_delta, programs.batch_membership, dd);
     let with_topic = budgets.iter().any(|b| b.topic_amp.iter().any(|&a| a > 0.0));
     // A gene with no per-cell term in a group has one multiplier per batch:
-    // one CDF table per group and batch, searched per draw. The others walk
-    // their mixture.
+    // one CDF table per group and batch, searched per draw, unless it would
+    // be too long to keep. The others invert their mixture per draw.
     let fixed = |b: &DispersionBudget, g: usize| b.topic_amp[g] == 0.0 && b.noise_amp[g] == 0.0;
     let tables: Vec<Vec<Vec<Vec<f64>>>> = budgets
         .iter()
@@ -245,9 +245,12 @@ pub fn sample_reference_counts(
                         .active_genes
                         .par_iter()
                         .filter(|&&g| fixed(budget, g))
-                        .map(|&g| {
+                        .filter_map(|&g| {
                             let m = (depth_offset + shift[g] - batch_centre[g]).exp() as f64;
-                            (g, budget.marginal[g].cdf_table(m))
+                            // one walk per gene and batch; past TABLE_MAX_RATE the
+                            // table would hold millions of values, and draws invert instead
+                            let marginal = &budget.marginal[g];
+                            marginal.table_fits(m).then(|| (g, marginal.cdf_table(m)))
                         })
                         .collect();
                     for (g, t) in built {
@@ -301,8 +304,9 @@ pub fn sample_reference_counts(
                 };
                 let z = rho * z_depth + (1.0 - rho * rho).max(0.0).sqrt() * e;
                 let u = phi(z as f64).clamp(1e-7, 1.0 - 1e-7);
-                let x = if fixed(budget, g) {
-                    tables[k][b][g].partition_point(|&f| f < u) as u32
+                let table = &tables[k][b][g];
+                let x = if !table.is_empty() {
+                    table.partition_point(|&f| f < u) as u32
                 } else {
                     let m = (ln_m as f64).exp();
                     if !m.is_finite() || m <= 0.0 {

@@ -34,6 +34,23 @@ const TAIL_MASS: f64 = 1e-9;
 /// mixture fitted to counts.
 const MAX_WALK: usize = 1 << 24;
 
+/// Largest scaled rate at which [`Prepared::inverse_cdf`] walks the CDF up
+/// from 0 to the count, however far: a walk costs a step per count.
+const WALK_MAX_RATE: f64 = 1024.0;
+
+/// Past [`WALK_MAX_RATE`], counts walked before bisecting on the exact CDF
+/// above them: a gene whose counts are mostly low stops within them, as the
+/// walk did; a high count costs about `log2` of itself in exact-CDF steps.
+const WALK_BEFORE_BISECTING: usize = 64;
+
+/// Largest scaled rate at which [`Prepared::cdf_table`] is built for
+/// [`Prepared::table_fits`]: a table holds about a value per count.
+const TABLE_MAX_RATE: f64 = (1u32 << 20) as f64;
+
+/// Standard deviations past which an atom's CDF is taken as 0 or 1: its
+/// tail there is below `1e-100` of its weight, at any rate.
+const ATOM_TAIL_SD: f64 = 40.0;
+
 /// A Poisson mixture: atoms `rates[k]` with weights `weights[k]` summing to 1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PoissonMixture {
@@ -210,6 +227,12 @@ impl PoissonMixture {
                 .map(|&r| if r > 0.0 { r.ln() } else { f64::NEG_INFINITY })
                 .collect(),
             rates: self.rates.clone(),
+            // the atoms the walk uses, so every path sees one mixture
+            max_rate: self
+                .rates
+                .iter()
+                .take(MAX_ATOMS)
+                .fold(0.0, |a, &r| a.max(r)),
         }
     }
 }
@@ -221,9 +244,16 @@ pub struct Prepared {
     ln_weights: Vec<f64>,
     ln_rates: Vec<f64>,
     rates: Vec<f64>,
+    max_rate: f64,
 }
 
 impl Prepared {
+    /// Whether a [`Self::cdf_table`] at `scale` stays short enough to keep:
+    /// every scaled rate at most [`TABLE_MAX_RATE`].
+    pub fn table_fits(&self, scale: f64) -> bool {
+        self.max_rate * scale <= TABLE_MAX_RATE
+    }
+
     /// `F(0), F(1), …` with the rates scaled by `scale`, until the tail
     /// mass is below [`TAIL_MASS`].
     pub fn cdf_table(&self, scale: f64) -> Vec<f64> {
@@ -235,12 +265,68 @@ impl Prepared {
         table
     }
 
-    /// `min { x : F(x) ≥ u }` with the rates scaled by `scale`.
+    /// `min { x : F(x) ≥ u }` with the rates scaled by `scale`. A walk up
+    /// from 0 while every scaled rate is at most [`WALK_MAX_RATE`]; past it,
+    /// a walk of [`WALK_BEFORE_BISECTING`] counts, then a bisection on the
+    /// exact CDF above them. Both give the same count, but where `u` falls
+    /// within rounding of a CDF step. 0 for a non-finite or non-positive
+    /// scale.
     pub fn inverse_cdf(&self, u: f64, scale: f64) -> u32 {
-        if u <= 0.0 {
+        if u <= 0.0 || !scale.is_finite() || scale <= 0.0 {
             return 0;
         }
-        self.walk(scale, |cdf| cdf >= u.min(1.0 - TAIL_MASS)) as u32
+        let target = u.min(1.0 - TAIL_MASS);
+        let top = self.max_rate * scale;
+        if top <= WALK_MAX_RATE {
+            return self.walk(scale, |cdf| cdf >= target) as u32;
+        }
+        let (mut steps, mut reached) = (0, false);
+        let x = self.walk(scale, |cdf| {
+            steps += 1;
+            reached = cdf >= target;
+            reached || steps > WALK_BEFORE_BISECTING
+        });
+        if reached {
+            return x as u32;
+        }
+        // F(x) < target here; past `hi` every atom's CDF is 1, as `cdf` takes it
+        let hi = (top + ATOM_TAIL_SD * (top.sqrt() + 1.0)).ceil();
+        let (mut lo, mut hi) = (x as u32 + 1, hi.min(u32::MAX as f64) as u32);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.cdf(mid, scale) >= target {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+
+    /// `F(x)` with the rates scaled by `scale`: `Σ_k w_k · Q(x + 1, λ_k·s)`,
+    /// `Q` the regularized upper incomplete gamma, `P(Poisson(λ) ≤ x)`. An
+    /// atom [`ATOM_TAIL_SD`] standard deviations or more from `x` adds its
+    /// whole weight or nothing.
+    fn cdf(&self, x: u32, scale: f64) -> f64 {
+        let a = x as f64 + 1.0;
+        let total: f64 = self
+            .rates
+            .iter()
+            .zip(&self.ln_weights)
+            .take(MAX_ATOMS)
+            .map(|(&r, &ln_w)| {
+                let lam = r * scale;
+                let far = ATOM_TAIL_SD * (lam.sqrt() + 1.0);
+                if lam <= 0.0 || a > lam + far {
+                    ln_w.exp()
+                } else if a < lam - far {
+                    0.0
+                } else {
+                    ln_w.exp() * statrs::function::gamma::gamma_ur(a, lam)
+                }
+            })
+            .sum();
+        total.min(1.0)
     }
 
     /// Walk `F(0), F(1), …` until `stop(F(x))`; that `x`. Each atom's term
@@ -344,17 +430,38 @@ mod tests {
         assert!(nb_zero - zero > 0.1, "the NB's zeros {nb_zero} vs {zero}");
     }
 
-    /// A light atom far beyond the mixture's SD is still reached: walks
-    /// stop on tail mass, not on a moment bound.
+    /// A light atom far beyond the mixture's SD is still reached, by a walk
+    /// (an atom at 1000) and by the bisection past it (at 8000): both stop on
+    /// tail mass, not on a moment bound.
     #[test]
-    fn walks_reach_a_light_atom_far_out() {
-        let fit = PoissonMixture {
-            rates: vec![0.0, 0.5, 8000.0],
-            weights: vec![0.9, 0.0999, 1e-4],
-        };
-        let p = fit.prepare();
-        assert!(p.inverse_cdf(1.0 - 1e-5, 1.0) > 7000);
-        assert!(*p.cdf_table(1.0).last().unwrap() >= 1.0 - TAIL_MASS);
+    fn draws_reach_a_light_atom_far_out() {
+        for far_rate in [1000.0, 8000.0] {
+            let fit = PoissonMixture {
+                rates: vec![0.0, 0.5, far_rate],
+                weights: vec![0.9, 0.0999, 1e-4],
+            };
+            let p = fit.prepare();
+            assert!(p.inverse_cdf(1.0 - 1e-5, 1.0) as f64 > 0.85 * far_rate);
+            assert!(*p.cdf_table(1.0).last().unwrap() >= 1.0 - TAIL_MASS);
+        }
+    }
+
+    /// Past [`WALK_MAX_RATE`], a count within [`WALK_BEFORE_BISECTING`] is the
+    /// walk's own; a non-finite scale draws 0.
+    #[test]
+    fn low_counts_of_a_high_mixture_are_walked() {
+        let p = PoissonMixture {
+            rates: vec![0.0, 0.5, 2.0, 6.0, 1100.0],
+            weights: vec![0.2, 0.3, 0.2, 0.2, 0.1],
+        }
+        .prepare();
+        for u in [0.1, 0.5, 0.85] {
+            let walked = p.walk(1.0, |cdf| cdf >= u) as u32;
+            assert!(walked < WALK_BEFORE_BISECTING as u32);
+            assert_eq!(p.inverse_cdf(u, 1.0), walked, "u {u}");
+        }
+        assert_eq!(p.inverse_cdf(0.5, f64::INFINITY), 0);
+        assert_eq!(p.inverse_cdf(0.5, f64::NAN), 0);
     }
 
     #[test]
@@ -373,6 +480,50 @@ mod tests {
             }
         }
         assert_eq!(fit.inverse_cdf(0.29, 1.0), 0);
+    }
+
+    /// Past [`WALK_MAX_RATE`] the bisection returns the quantile: the least
+    /// `x` with `F(x) ≥ u`, up to rounding (where `F` is flat at `u` within
+    /// rounding, the walk, whose running sum gathers rounding as it goes,
+    /// and the exact CDF may stop at different ends of the flat). It agrees
+    /// with the walk elsewhere: a four-atom mixture, most of its counts low,
+    /// scaled 200 to 8000 times, at quantiles across the range and in both
+    /// tails.
+    #[test]
+    fn bisection_returns_the_quantile() {
+        let fit = PoissonMixture {
+            rates: vec![0.0, 0.3, 2.0, 40.0],
+            weights: vec![0.1, 0.4, 0.3, 0.2],
+        }
+        .prepare();
+        let eps = 1e-12;
+        let (mut differ, mut total) = (0, 0);
+        for scale in [200.0, 520.0, 2800.0, 8000.0] {
+            assert!(fit.rates.iter().any(|&r| r * scale > WALK_MAX_RATE));
+            let quantiles = (1..400).map(|i| i as f64 / 400.0).chain([1e-7, 1.0 - 1e-7]);
+            for u in quantiles {
+                let x = fit.inverse_cdf(u, scale);
+                assert!(
+                    fit.cdf(x, scale) >= u - eps,
+                    "u {u} scale {scale}: F({x}) < u"
+                );
+                assert!(
+                    x == 0 || fit.cdf(x - 1, scale) < u + eps,
+                    "u {u} scale {scale}: F({}) >= u",
+                    x - 1
+                );
+                let walked = fit.walk(scale, |cdf| cdf >= u) as u32;
+                total += 1;
+                if walked != x {
+                    // the walk's running sum carries about 1e-15 of rounding per step
+                    let walk_eps = eps + 1e-15 * walked as f64;
+                    let flat = (fit.cdf(walked.min(x), scale) - u).abs() < walk_eps;
+                    assert!(flat, "u {u} scale {scale}: walk {walked}, bisection {x}");
+                    differ += 1;
+                }
+            }
+        }
+        assert!(differ * 100 < total, "{differ} of {total} differ");
     }
 
     #[test]
