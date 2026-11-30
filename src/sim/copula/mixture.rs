@@ -11,6 +11,8 @@
 //! any excess zeros), and a change of mean — topics, batches, `--depth` —
 //! scales its rates.
 
+use legume_numeric::count_quantile::{DiscreteCountDistribution, PoissonMixtureDistribution};
+
 /// Log-spaced rates on the grid, besides the rate-0 atom.
 const GRID_RATES: usize = 50;
 
@@ -36,20 +38,17 @@ const MAX_WALK: usize = 1 << 24;
 
 /// Largest scaled rate at which [`Prepared::inverse_cdf`] walks the CDF up
 /// from 0 to the count, however far: a walk costs a step per count.
+/// Past it, legume-numeric's exact quantile,
+/// whose cost grows with the logarithm of the count.
 const WALK_MAX_RATE: f64 = 1024.0;
 
-/// Past [`WALK_MAX_RATE`], counts walked before bisecting on the exact CDF
-/// above them: a gene whose counts are mostly low stops within them, as the
-/// walk did; a high count costs about `log2` of itself in exact-CDF steps.
-const WALK_BEFORE_BISECTING: usize = 64;
+/// Past [`WALK_MAX_RATE`], counts walked before handing over to legume-numeric:
+/// a gene whose counts are mostly low stops within them, cheaply, as the walk did.
+const WALK_BEFORE_EXACT_QUANTILE: usize = 64;
 
 /// Largest scaled rate at which [`Prepared::cdf_table`] is built for
 /// [`Prepared::table_fits`]: a table holds about a value per count.
 const TABLE_MAX_RATE: f64 = (1u32 << 20) as f64;
-
-/// Standard deviations past which an atom's CDF is taken as 0 or 1: its
-/// tail there is below `1e-100` of its weight, at any rate.
-const ATOM_TAIL_SD: f64 = 40.0;
 
 /// A Poisson mixture: atoms `rates[k]` with weights `weights[k]` summing to 1.
 #[derive(Debug, Clone, PartialEq)]
@@ -219,8 +218,18 @@ impl PoissonMixture {
 
     /// The atoms in the form a draw needs, computed once.
     pub fn prepare(&self) -> Prepared {
+        // the atoms every path uses, their weights summing to 1: a fitted mixture's already do,
+        // and are kept as they are, bit for bit; one built by hand, or cut to MAX_ATOMS, is
+        // normalized here so the walk and the exact quantile see one mixture
+        let k = self.rates.len().min(self.weights.len()).min(MAX_ATOMS);
+        let total: f64 = self.weights[..k].iter().sum();
+        let weights: Vec<f64> = if (total - 1.0).abs() > 1e-12 && total > 0.0 {
+            self.weights[..k].iter().map(|w| w / total).collect()
+        } else {
+            self.weights[..k].to_vec()
+        };
         Prepared {
-            ln_weights: self.weights.iter().map(|w| w.ln()).collect(),
+            ln_weights: weights.iter().map(|w| w.ln()).collect(),
             ln_rates: self
                 .rates
                 .iter()
@@ -233,18 +242,23 @@ impl PoissonMixture {
                 .iter()
                 .take(MAX_ATOMS)
                 .fold(0.0, |a, &r| a.max(r)),
+            // `None` for a mixture outside legume-numeric's domain (no positive weight):
+            // it draws u32::MAX past the walk's scales
+            exact: PoissonMixtureDistribution::new(&self.rates[..k], &weights).ok(),
         }
     }
 }
 
-/// A mixture's atoms as logarithms, so a draw at any scale needs no
-/// allocation and no logarithm of its own besides `ln scale`.
+/// A mixture's atoms as logarithms,
+/// so a walk at any scale needs no allocation and no logarithm of its own besides `ln scale`;
+/// and as legume-numeric's distribution, for the scales past the walk.
 #[derive(Debug, Clone)]
 pub struct Prepared {
     ln_weights: Vec<f64>,
     ln_rates: Vec<f64>,
     rates: Vec<f64>,
     max_rate: f64,
+    exact: Option<PoissonMixtureDistribution>,
 }
 
 impl Prepared {
@@ -265,68 +279,39 @@ impl Prepared {
         table
     }
 
-    /// `min { x : F(x) ≥ u }` with the rates scaled by `scale`. A walk up
-    /// from 0 while every scaled rate is at most [`WALK_MAX_RATE`]; past it,
-    /// a walk of [`WALK_BEFORE_BISECTING`] counts, then a bisection on the
-    /// exact CDF above them. Both give the same count, but where `u` falls
-    /// within rounding of a CDF step. 0 for a non-finite or non-positive
-    /// scale.
+    /// `min { x : F(x) ≥ u }` with the rates scaled by `scale`:
+    /// a walk up from 0 while every scaled rate is at most [`WALK_MAX_RATE`]
+    /// (the draws as before, bit for bit);
+    /// past it, a walk of [`WALK_BEFORE_EXACT_QUANTILE`] counts,
+    /// then legume-numeric's exact quantile (`count_quantile`),
+    /// which starts at the quantile of the atom holding `u` and settles it on the exact CDF.
+    /// The two give the same count, but where `u` falls within rounding of a CDF step.
+    /// 0 for a non-finite or non-positive scale;
+    /// `u32::MAX`, saturated, where legume-numeric refuses the scaled mixture
+    /// (its largest rate past `2^50`), as the count past any the walk could reach.
     pub fn inverse_cdf(&self, u: f64, scale: f64) -> u32 {
         if u <= 0.0 || !scale.is_finite() || scale <= 0.0 {
             return 0;
         }
         let target = u.min(1.0 - TAIL_MASS);
-        let top = self.max_rate * scale;
-        if top <= WALK_MAX_RATE {
+        if self.max_rate * scale <= WALK_MAX_RATE {
             return self.walk(scale, |cdf| cdf >= target) as u32;
         }
         let (mut steps, mut reached) = (0, false);
-        let x = self.walk(scale, |cdf| {
+        let walked = self.walk(scale, |cdf| {
             steps += 1;
             reached = cdf >= target;
-            reached || steps > WALK_BEFORE_BISECTING
+            reached || steps > WALK_BEFORE_EXACT_QUANTILE
         });
         if reached {
-            return x as u32;
+            return walked as u32;
         }
-        // F(x) < target here; past `hi` every atom's CDF is 1, as `cdf` takes it
-        let hi = (top + ATOM_TAIL_SD * (top.sqrt() + 1.0)).ceil();
-        let (mut lo, mut hi) = (x as u32 + 1, hi.min(u32::MAX as f64) as u32);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.cdf(mid, scale) >= target {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        lo
-    }
-
-    /// `F(x)` with the rates scaled by `scale`: `Σ_k w_k · Q(x + 1, λ_k·s)`,
-    /// `Q` the regularized upper incomplete gamma, `P(Poisson(λ) ≤ x)`. An
-    /// atom [`ATOM_TAIL_SD`] standard deviations or more from `x` adds its
-    /// whole weight or nothing.
-    fn cdf(&self, x: u32, scale: f64) -> f64 {
-        let a = x as f64 + 1.0;
-        let total: f64 = self
-            .rates
-            .iter()
-            .zip(&self.ln_weights)
-            .take(MAX_ATOMS)
-            .map(|(&r, &ln_w)| {
-                let lam = r * scale;
-                let far = ATOM_TAIL_SD * (lam.sqrt() + 1.0);
-                if lam <= 0.0 || a > lam + far {
-                    ln_w.exp()
-                } else if a < lam - far {
-                    0.0
-                } else {
-                    ln_w.exp() * statrs::function::gamma::gamma_ur(a, lam)
-                }
+        self.exact
+            .as_ref()
+            .and_then(|mix| mix.with_rates_scaled_by(scale).ok())
+            .map_or(u32::MAX, |scaled| {
+                scaled.exact_quantile(target).min(u32::MAX as u64) as u32
             })
-            .sum();
-        total.min(1.0)
     }
 
     /// Walk `F(0), F(1), …` until `stop(F(x))`; that `x`. Each atom's term
@@ -431,7 +416,7 @@ mod tests {
     }
 
     /// A light atom far beyond the mixture's SD is still reached, by a walk
-    /// (an atom at 1000) and by the bisection past it (at 8000): both stop on
+    /// (an atom at 1000) and by legume-numeric's exact quantile past it (at 8000): both stop on
     /// tail mass, not on a moment bound.
     #[test]
     fn draws_reach_a_light_atom_far_out() {
@@ -446,10 +431,10 @@ mod tests {
         }
     }
 
-    /// Past [`WALK_MAX_RATE`], a count within [`WALK_BEFORE_BISECTING`] is the
-    /// walk's own; a non-finite scale draws 0.
+    /// Past [`WALK_MAX_RATE`], the low counts of a mixture whose bulk is low are still the walk's;
+    /// a non-finite scale draws 0.
     #[test]
-    fn low_counts_of_a_high_mixture_are_walked() {
+    fn low_counts_of_a_high_mixture_are_the_walks() {
         let p = PoissonMixture {
             rates: vec![0.0, 0.5, 2.0, 6.0, 1100.0],
             weights: vec![0.2, 0.3, 0.2, 0.2, 0.1],
@@ -457,7 +442,10 @@ mod tests {
         .prepare();
         for u in [0.1, 0.5, 0.85] {
             let walked = p.walk(1.0, |cdf| cdf >= u) as u32;
-            assert!(walked < WALK_BEFORE_BISECTING as u32);
+            assert!(
+                (walked as usize) < WALK_BEFORE_EXACT_QUANTILE,
+                "u {u}: {walked}"
+            );
             assert_eq!(p.inverse_cdf(u, 1.0), walked, "u {u}");
         }
         assert_eq!(p.inverse_cdf(0.5, f64::INFINITY), 0);
@@ -482,43 +470,51 @@ mod tests {
         assert_eq!(fit.inverse_cdf(0.29, 1.0), 0);
     }
 
-    /// Past [`WALK_MAX_RATE`] the bisection returns the quantile: the least
-    /// `x` with `F(x) ≥ u`, up to rounding (where `F` is flat at `u` within
-    /// rounding, the walk, whose running sum gathers rounding as it goes,
-    /// and the exact CDF may stop at different ends of the flat). It agrees
-    /// with the walk elsewhere: a four-atom mixture, most of its counts low,
-    /// scaled 200 to 8000 times, at quantiles across the range and in both
-    /// tails.
+    /// Past [`WALK_MAX_RATE`] a draw past the first [`WALK_BEFORE_EXACT_QUANTILE`] counts is
+    /// legume-numeric's exact quantile, and every draw agrees with the walk but where `u` sits within rounding of a flat stretch of `F`
+    /// (where the walk, whose running sum gathers rounding as it goes,
+    /// may stop at the flat's other end):
+    /// a four-atom mixture, most of its counts low, scaled 200 to 8000 times,
+    /// at quantiles across the range and in both tails.
     #[test]
-    fn bisection_returns_the_quantile() {
+    fn past_the_walk_draws_are_the_exact_quantile() {
         let fit = PoissonMixture {
             rates: vec![0.0, 0.3, 2.0, 40.0],
             weights: vec![0.1, 0.4, 0.3, 0.2],
-        }
-        .prepare();
-        let eps = 1e-12;
+        };
+        let p = fit.prepare();
+        let exact = PoissonMixtureDistribution::new(&fit.rates, &fit.weights).unwrap();
         let (mut differ, mut total) = (0, 0);
         for scale in [200.0, 520.0, 2800.0, 8000.0] {
             assert!(fit.rates.iter().any(|&r| r * scale > WALK_MAX_RATE));
+            let scaled = exact.with_rates_scaled_by(scale).unwrap();
             let quantiles = (1..400).map(|i| i as f64 / 400.0).chain([1e-7, 1.0 - 1e-7]);
             for u in quantiles {
-                let x = fit.inverse_cdf(u, scale);
+                let x = p.inverse_cdf(u, scale);
+                let walked = p.walk(scale, |cdf| cdf >= u) as u32;
+                // the exact quantile under the mixture's CDF, read on legume-numeric's tails
+                let reaches = |c: u32| {
+                    if u <= 0.5 {
+                        scaled.cumulative_probability(c as u64) >= u - 1e-12
+                    } else {
+                        scaled.survival_probability(c as u64) <= 1.0 - u + 1e-12
+                    }
+                };
+                assert!(reaches(x), "u {u} scale {scale}: F({x}) < u");
                 assert!(
-                    fit.cdf(x, scale) >= u - eps,
-                    "u {u} scale {scale}: F({x}) < u"
-                );
-                assert!(
-                    x == 0 || fit.cdf(x - 1, scale) < u + eps,
-                    "u {u} scale {scale}: F({}) >= u",
+                    x == 0 || !reaches(x - 1) || walked != x,
+                    "u {u} scale {scale}: F({}) ≥ u",
                     x - 1
                 );
-                let walked = fit.walk(scale, |cdf| cdf >= u) as u32;
                 total += 1;
                 if walked != x {
                     // the walk's running sum carries about 1e-15 of rounding per step
-                    let walk_eps = eps + 1e-15 * walked as f64;
-                    let flat = (fit.cdf(walked.min(x), scale) - u).abs() < walk_eps;
-                    assert!(flat, "u {u} scale {scale}: walk {walked}, bisection {x}");
+                    let walk_eps = 1e-12 + 1e-15 * walked as f64;
+                    let f = scaled.cumulative_probability(walked.min(x) as u64);
+                    assert!(
+                        (f - u).abs() < walk_eps,
+                        "u {u} scale {scale}: walk {walked}, exact {x}"
+                    );
                     differ += 1;
                 }
             }
