@@ -51,14 +51,14 @@ mcp = ["dep:legume-mcp"]
 # to an agent as images.
 figure = ["dep:legume-tui", "legume-tui/figure", "dep:usvg", "dep:svg2pdf"]
 alg = ["aux"]
-sim = ["alg", "dep:statrs"]
+sim = ["alg", "dep:statrs", "legume-numeric/count_quantile"]
 # Pulls in libhdf5 — opt-in so installs on hosts without HDF5 headers still
 # build. When off, the HDF5 sparse backend and all H5/H5AD readers compile
 # out; .zarr / .zarr.zip remain the supported formats.
 hdf5 = ["dep:hdf5", "dep:hdf5-sys", "ndarray"]
 
 [dependencies]
-legume-numeric = { version = "0.10.11", default-features = false, features = ["matrix", "param"] }
+legume-numeric = { version = "0.10.22", default-features = false, features = ["matrix", "param"] }
 legume-genomic-types = "0.6.2"
 
 anyhow = "1.0"
