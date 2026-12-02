@@ -1019,7 +1019,12 @@ pub(super) fn collect_matched_stat_coarse(
                         continue;
                     }
 
-                    // Softmax weights from negative distances
+                    // Softmax weights from negative distances. They are
+                    // relative (normalized to sum to 1), so there is no
+                    // caliper: however far the nearest pb-samples of other
+                    // batches are, they make the whole counterfactual. A
+                    // state found in one batch only is matched to the
+                    // nearest of another state, and its markers enter δ.
                     let max_neg_d = filtered
                         .iter()
                         .map(|(_, d)| -d)
