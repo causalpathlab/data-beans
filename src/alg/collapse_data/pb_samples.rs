@@ -428,6 +428,9 @@ impl MatchablePbSamples {
 /// the per-pb-sample stratum table with the query's own stratum; only
 /// pb-samples of that stratum are kept. Returned distance per pb-sample is the
 /// minimum over its collapsed cells.
+///
+/// No distance cutoff (caliper): the `knn` nearest are returned however far
+/// they are, so a pb-sample of a state no other batch has is still matched.
 pub(crate) fn knn_distinct_pbsamples_in_batch(
     bknn: &ColumnDict<usize>,
     query: &[f32],

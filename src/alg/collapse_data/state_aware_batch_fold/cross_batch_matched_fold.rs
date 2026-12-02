@@ -4,6 +4,13 @@
 //! projection), and the node's fold for a batch is its base-adjusted sum over
 //! the matched counterfactual sum, centred over the node's batches, on top of
 //! the node's base (δ, or its parent's fold).
+//!
+//! No caliper: every pseudobulk is matched to its nearest of each other
+//! batch, however far, so a state found in one donor only is matched to the
+//! nearest of another state and its markers enter that donor's fold (a
+//! donor-deviation analysis should read counts not divided by it). And the
+//! residual, centred over a node's n batches, is n/(n−1) times the log fold
+//! on exact data, kept unrescaled (`centred_log_ratio`).
 
 use super::pseudobulk_sums::PseudobulkSums;
 use super::{StateAwareBatchFoldParams, COORD_DIM};
