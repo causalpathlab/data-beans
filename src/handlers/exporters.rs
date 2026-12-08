@@ -103,6 +103,20 @@ mod h5ad {
                          as do features whose key is listed on rows that differ."
         )]
         pub var: Option<Box<str>>,
+
+        #[arg(
+            long,
+            value_delimiter = ',',
+            num_args = 1,
+            value_name = "X,Y",
+            requires = "obs",
+            help = "Two --obs columns, x and y, to write as obsm[\"spatial\"]",
+            long_help = "Two --obs columns, x then y (e.g. --spatial x,y), written as the cells'\n\
+                         coordinates in obsm[\"spatial\"], where squidpy, SpatialDM and COMMOT\n\
+                         read them. They stay in obs too. Every cell needs a finite number in\n\
+                         both: a cell --obs leaves unmatched (NA) is refused."
+        )]
+        pub spatial: Option<Vec<Box<str>>>,
     }
 
     /// `to-h5ad`: [`to_h5ad`] of the backend `data_file`, to `--output` or
@@ -111,9 +125,16 @@ mod h5ad {
         let output = h5ad_path(&args.data_file, args.output.as_deref());
         info!("Exporting {}", args.data_file);
         let mut data = open_sparse_matrix_by_path(&args.data_file)?;
+        let spatial = args
+            .spatial
+            .clone()
+            .map(<[Box<str>; 2]>::try_from)
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("--spatial takes two columns, x,y"))?;
         let opts = H5adExport {
             obs: args.obs.clone(),
             var: args.var.clone(),
+            spatial,
         };
         to_h5ad(data.as_mut(), &output, &opts)
     }

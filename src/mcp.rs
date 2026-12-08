@@ -90,7 +90,9 @@ unless `out` ends in .zarr (a directory) or .h5. Paths are resolved against \
 the server's working directory; results give the paths written. On a big \
 store, pass `background` to these (and to qc, which then writes `out`, or on \
 a dry run only its `report` and a named `figure`): the call returns a job \
-at once, with the paths it will write.
+at once, with the paths it will write. to_h5ad (in builds with HDF5) \
+exports a backend to a new .h5ad for Python tools, with obs and var tables \
+and obsm[\"spatial\"] from two obs columns.
 
 A person may be watching (`data-beans mcp watch`): a \"Note from the user\" \
 in a result is theirs to you; take it into account. A call they stopped \
@@ -148,7 +150,7 @@ fn tools() -> Vec<ToolSpec> {
     });
     let limit = json!({ "type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "description": "Entries to return (default 100)" });
     let figure = json!({ "type": ["boolean", "string"], "description": "Also the figure, returned as an image: true for a PNG in today's results folder, or a new .png, .pdf or .svg to write" });
-    vec![
+    let mut v = vec![
         ToolSpec::new(
             "info",
             "A backend's number of rows, columns and non-zeros, and its metadata.",
@@ -311,7 +313,25 @@ fn tools() -> Vec<ToolSpec> {
                 &["data"],
             ),
         ),
-    ]
+    ];
+    if cfg!(feature = "hdf5") {
+        v.push(ToolSpec::new(
+            "to_h5ad",
+            "Export a backend to an AnnData .h5ad file for Python tools (scanpy, squidpy, CellPhoneDB, SpatialDM, COMMOT), as `data-beans to-h5ad` does: X is cells x features (CSR), obs and var are indexed by the cell and feature names. `obs` and `var` attach annotation tables; `spatial` copies two obs columns into obsm[\"spatial\"].",
+            schema(
+                json!({
+                    "data": data,
+                    "out": { "type": "string", "description": "A new .h5ad file; must not exist. Omitted, a new name in today's results folder" },
+                    "obs": { "type": "string", "description": "Cell table (TSV, gzip is fine) keyed by its first column; its other columns become obs columns. A cell named barcode@donor also matches the row keyed barcode whose donor_id is donor, or else the row keyed barcode. Unmatched cells get NA" },
+                    "var": { "type": "string", "description": "Feature table (TSV, gzip is fine) keyed by its first column; its other columns become var columns, NA where unmatched" },
+                    "spatial": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2, "description": "Two obs columns, x then y, written as obsm[\"spatial\"]; needs `obs`, and a number in both for every cell" },
+                    "background": background,
+                }),
+                &["data"],
+            ),
+        ));
+    }
+    v
 }
 
 /// What o opens on a call: a `qc` call in the QC view, on the data it
@@ -425,6 +445,7 @@ impl Handler for DataBeans {
                 )?
             }
             "merge" => merge(&a, cx)?,
+            "to_h5ad" if cfg!(feature = "hdf5") => to_h5ad(&a, cx)?,
             _ => anyhow::bail!("no tool {name}"),
         };
         Ok(vec![Content::Json(v)])
@@ -938,10 +959,23 @@ fn written_with(
     Ok((v, printed))
 }
 
-/// Run `argv`, a command that writes the table `out` (made of `what`).
-fn to_file(cx: &Call, mut argv: Vec<String>, out: &str, what: &str) -> Result<Value> {
+/// Run `argv`, a command that writes the file `out` (made of `what`), or
+/// start it as a job in the `background`.
+fn to_file(
+    cx: &Call,
+    mut argv: Vec<String>,
+    out: &str,
+    what: &str,
+    background: bool,
+) -> Result<Value> {
     fresh(out)?;
     argv.extend(["-o".into(), out.into()]);
+    let claim = Claim::new(cx, &[out])?;
+    if background {
+        let job = data_beans_job(cx, &argv, &[out], what, json!(absolute(out)))?;
+        claim.keep(&[out]);
+        return Ok(Value::Object(job));
+    }
     data_beans_making(cx, &argv, &[out], what)?;
     Ok(json!({ "written": absolute(out) }))
 }
@@ -1081,7 +1115,7 @@ fn statistics(a: &Arguments, cx: &Call) -> Result<Vec<Content>> {
     }
     let what = format!("{dim} statistics of {}", data.join(", "));
     if let Some(out) = &out {
-        let Value::Object(mut v) = to_file(cx, argv, out, &what)? else {
+        let Value::Object(mut v) = to_file(cx, argv, out, &what, false)? else {
             unreachable!("to_file answers with an object");
         };
         let images = figure
@@ -1197,7 +1231,7 @@ fn grouped_statistics(
         "row statistics per group in {groups} of {}",
         data.join(", ")
     );
-    Ok(vec![Content::Json(to_file(cx, argv, out, &what)?)])
+    Ok(vec![Content::Json(to_file(cx, argv, out, &what, false)?)])
 }
 
 fn values(a: &Arguments, cx: &Call) -> Result<Value> {
@@ -1235,7 +1269,7 @@ fn values(a: &Arguments, cx: &Call) -> Result<Value> {
     let argv = argv([command, &data, "-i", &spec.join(",")]);
     if let Some(out) = a.str("out") {
         let what = format!("the counts of {} {command} of {data}", taken.len());
-        return to_file(cx, argv, out, &what);
+        return to_file(cx, argv, out, &what, false);
     }
     let text = data_beans(cx, &argv)?;
     let mut lines = text.lines();
@@ -1605,6 +1639,40 @@ fn subsample(a: &Arguments, cx: &Call) -> Result<Value> {
         v.insert("batches".into(), json!(absolute(labels)));
     }
     Ok(Value::Object(v))
+}
+
+/// `to-h5ad`: the backend `data` as a new AnnData file.
+fn to_h5ad(a: &Arguments, cx: &Call) -> Result<Value> {
+    let data = a.path("data")?;
+    let out = a.out_or(cx, (&named(&data, "anndata"), ".h5ad"), |c| {
+        Path::new(c).exists() || being_written(cx, c).is_some()
+    })?;
+    // to-h5ad would add the suffix itself: the name written is the one given.
+    anyhow::ensure!(out.ends_with(".h5ad"), "`out` is a .h5ad file");
+    // `to_file` replaces no file, so never `data` either.
+    let mut argv = argv(["to-h5ad", &data]);
+    // What shaped the file, for the record.
+    let mut what = format!("{data} as AnnData");
+    for key in ["obs", "var"] {
+        if a.given(key).is_some() {
+            let table = a.path(key)?;
+            argv.push(format!("--{key}={table}"));
+            what += &format!(", {key} from {table}");
+        }
+    }
+    if a.given("spatial").is_some() {
+        let xy: [String; 2] = a
+            .strings("spatial")?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("`spatial` is two obs columns, x then y"))?;
+        if let Some(c) = xy.iter().find(|c| c.contains(',')) {
+            anyhow::bail!("`spatial` column {c}: a name with a comma; rename it");
+        }
+        let xy = xy.join(",");
+        argv.push(format!("--spatial={xy}"));
+        what += &format!(", obsm[\"spatial\"] from {xy}");
+    }
+    to_file(cx, argv, &out, &what, a.flag("background")?)
 }
 
 fn split(a: &Arguments, cx: &Call) -> Result<Value> {

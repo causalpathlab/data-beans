@@ -377,6 +377,7 @@ fn cell_metadata_round_trips_when_donors_share_a_barcode() {
         output: Some(back.to_str().unwrap().into()),
         obs: Some(format!("{stem}.cell_metadata.tsv.gz").into()),
         var: None,
+        spatial: None,
     })
     .unwrap();
     let obs = hdf5::File::open(&back).unwrap().group("obs").unwrap();
