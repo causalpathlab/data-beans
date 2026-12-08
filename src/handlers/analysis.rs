@@ -58,10 +58,13 @@ pub struct RunStatArgs {
     #[arg(
         short = 'g',
         long,
+        conflicts_with_all = ["figure", "row_name_pattern"],
         help = "Column group membership file for row statistics",
         long_help = "File defining column group membership.\n\
                      It applies when accumulating statistics over rows.\n\
-                     The statistics are then computed group-wise."
+                     The statistics are then computed group-wise, over the columns\n\
+                     it names (exactly, or by the base key before --delimiter);\n\
+                     the others are left out."
     )]
     pub column_group_file: Option<Box<str>>,
 
@@ -138,7 +141,11 @@ pub struct RunStatArgs {
 /// data files. Statistics can be stratified by column groups if a group membership
 /// file is provided.
 pub fn run_stat(cmd_args: &RunStatArgs) -> anyhow::Result<()> {
-    let grouped = cmd_args.stat_dim == Some(StatDim::Row) && cmd_args.column_group_file.is_some();
+    anyhow::ensure!(
+        cmd_args.column_group_file.is_none() || cmd_args.stat_dim == Some(StatDim::Row),
+        "--column-group-file gives row statistics: add -s row"
+    );
+    let grouped = cmd_args.column_group_file.is_some();
     let explore_after = !grouped && wants_explorer(cmd_args);
     // The explorer's session first: hosted, the statistics are computed
     // (and written) in the session, not here.
@@ -158,17 +165,16 @@ pub fn run_stat(cmd_args: &RunStatArgs) -> anyhow::Result<()> {
         if let Some(column_group_file) = &cmd_args.column_group_file {
             let cols = data.column_names()?;
 
-            // Load membership and match to data columns
-            // Use delimiter to extract base barcode for matching
-            let membership = Membership::from_file(column_group_file, 0, 1, true)?
+            // Exact or base-key matches only: a prefix match would sum a
+            // cell the file does not name into some group.
+            let membership = Membership::from_file(column_group_file, 0, 1, false)?
                 .with_delimiter(cmd_args.delimiter);
             let (column_membership, stats) = membership.match_keys(&cols);
 
             info!(
-                "Column matching: {} exact + {} base_key + {} prefix = {}/{} matched",
+                "Column matching: {} exact + {} base_key = {}/{} matched",
                 stats.exact,
                 stats.base_key,
-                stats.prefix,
                 stats.total_matched(),
                 stats.total()
             );
@@ -176,16 +182,15 @@ pub fn run_stat(cmd_args: &RunStatArgs) -> anyhow::Result<()> {
             if column_membership.is_empty() {
                 let data_sample: Vec<_> = cols.iter().take(3).collect();
                 let memb_sample = membership.sample_keys(3);
-                info!("Data columns sample: {:?}", data_sample);
-                info!("Membership keys sample: {:?}", memb_sample);
+                anyhow::bail!(
+                    "no column of the data is named in {column_group_file}: \
+                     columns like {data_sample:?}, keys like {memb_sample:?}"
+                );
             }
-
-            let unique_groups = membership.unique_groups();
-            info!(
-                "Will collect stats for {} groups: {:?}",
-                unique_groups.len(),
-                unique_groups
-            );
+            let left_out = cols.len() - column_membership.len();
+            if left_out > 0 {
+                warn!("{left_out} columns not named in {column_group_file} are left out");
+            }
 
             let (group_names, group_stats) = collect_stratified_row_stat_across_vec(
                 &data,
@@ -199,13 +204,11 @@ pub fn run_stat(cmd_args: &RunStatArgs) -> anyhow::Result<()> {
                 group_names
             );
 
-            if cmd_args.figure.is_some() {
-                warn!("--figure is not available with --column-group-file; skipping it");
-            }
+            let row_names = data.row_names()?;
             if cmd_args.output.eq_ignore_ascii_case("stdout") {
                 for (g, row_stat) in group_names.iter().zip(group_stats.iter()) {
                     let out: Vec<Box<str>> = row_stat
-                        .to_string_vec(&data.row_names()?, "\t")?
+                        .to_string_vec(&row_names, "\t")?
                         .into_iter()
                         .map(|s| format!("{}\t{}", g, s).into_boxed_str())
                         .collect();
@@ -217,7 +220,7 @@ pub fn run_stat(cmd_args: &RunStatArgs) -> anyhow::Result<()> {
                 info!("writing out: {}", cmd_args.output);
                 save_grouped_stats_parquet(
                     &cmd_args.output,
-                    &data.row_names()?,
+                    &row_names,
                     &group_names,
                     &group_stats,
                 )?;

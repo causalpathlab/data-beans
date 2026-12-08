@@ -174,12 +174,14 @@ fn tools() -> Vec<ToolSpec> {
         ),
         ToolSpec::new(
             "statistics",
-            "Per-row or per-column statistics (nnz, tot, mu, sig) over one or more backends: quantiles of each, and the top entries by `sort_by`. With `out` (.parquet), the full table is written there instead. With `figure`, also the histograms of nnz, sum, mean and sd and mean against sd (with the Poisson line), as an image.",
+            "Per-row or per-column statistics (nnz, tot, mu, sig) over one or more backends: quantiles of each, and the top entries by `sort_by`. With `out` (.parquet), the full table is written there instead. With `figure`, also the histograms of nnz, sum, mean and sd and mean against sd (with the Poisson line), as an image. With `groups` (rows only, `out` required, no `figure`), each row's statistics within every group of cells, in one pass: pseudo-bulk sums per gene and group.",
             schema(
                 json!({
                     "data": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                     "axis": axis,
                     "row_pattern": { "type": "string", "description": "Column statistics count only rows matching this case-insensitive regex, e.g. ^MT-" },
+                    "groups": { "type": "string", "description": "Row statistics per group of cells: a table of two columns (cell name, group label), tab-separated, or comma-separated when named .csv; optionally .gz. Cell names match exactly or by the part before `delimiter`; cells it does not name are left out. Needs `out`; not with `row_pattern`, `sort_by`, `ascending`, `limit` or `figure`" },
+                    "delimiter": { "type": "string", "minLength": 1, "maxLength": 1, "description": "With `groups`: cell names match by the part before this character, e.g. ACGT-1@batch1 as ACGT-1 (default @)" },
                     "sort_by": { "type": "string", "enum": ["nnz", "tot", "mu", "sig"] },
                     "ascending": { "type": "boolean" },
                     "limit": limit,
@@ -1058,16 +1060,27 @@ fn statistics(a: &Arguments, cx: &Call) -> Result<Vec<Content>> {
     anyhow::ensure!(!data.is_empty(), "`data` is required");
     let dim = if a.rows()? { "row" } else { "column" };
     let mut argv = argv(["statistics", &data.join(","), "-s", dim, "--batch-process"]);
+    let out = a.given("out").map(|_| a.path("out")).transpose()?;
+    if let Some(out) = &out {
+        anyhow::ensure!(out.ends_with(".parquet"), "`out` is a .parquet file");
+    }
+    if a.given("groups").is_some() {
+        let out = out.context("`groups` writes a table: give `out` (.parquet)")?;
+        return grouped_statistics(a, cx, &data, argv, &out);
+    }
     if let Some(p) = a.str("row_pattern") {
         argv.push(format!("--row-name-pattern={p}"));
     }
+    anyhow::ensure!(
+        a.given("delimiter").is_none(),
+        "`delimiter` goes with `groups`"
+    );
     let figure = a.figure(cx, &named(&data[0], &format!("{dim}_statistics")))?;
     if let Some(f) = &figure {
         argv.push(format!("--figure={}", f.path));
     }
     let what = format!("{dim} statistics of {}", data.join(", "));
-    if let Some(out) = a.str("out") {
-        anyhow::ensure!(out.ends_with(".parquet"), "`out` is a .parquet file");
+    if let Some(out) = &out {
         let Value::Object(mut v) = to_file(cx, argv, out, &what)? else {
             unreachable!("to_file answers with an object");
         };
@@ -1153,6 +1166,38 @@ fn statistics(a: &Arguments, cx: &Call) -> Result<Vec<Content>> {
     Ok(std::iter::once(Content::Json(Value::Object(v)))
         .chain(images)
         .collect())
+}
+
+/// Row statistics within each group of cells, written to `out`.
+fn grouped_statistics(
+    a: &Arguments,
+    cx: &Call,
+    data: &[String],
+    mut argv: Vec<String>,
+    out: &str,
+) -> Result<Vec<Content>> {
+    anyhow::ensure!(
+        a.rows()?,
+        "`groups` gives row statistics: set `axis` to rows"
+    );
+    // What shapes the summary has no place in a table written whole.
+    for key in ["row_pattern", "sort_by", "ascending", "limit"] {
+        anyhow::ensure!(a.given(key).is_none(), "`{key}` does not go with `groups`");
+    }
+    anyhow::ensure!(
+        matches!(a.given("figure"), None | Some(Value::Bool(false))),
+        "`figure` is not available with `groups`"
+    );
+    let groups = a.path("groups")?;
+    argv.push(format!("--column-group-file={groups}"));
+    if let Some(d) = a.parse::<char>("delimiter")? {
+        argv.push(format!("--delimiter={d}"));
+    }
+    let what = format!(
+        "row statistics per group in {groups} of {}",
+        data.join(", ")
+    );
+    Ok(vec![Content::Json(to_file(cx, argv, out, &what)?)])
 }
 
 fn values(a: &Arguments, cx: &Call) -> Result<Value> {

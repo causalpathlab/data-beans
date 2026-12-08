@@ -5,9 +5,9 @@ use crate::sparse_io_vector::*;
 use indicatif::ParallelProgressIterator;
 use legume_numeric::matrix::sparse_stat::{SparseColumnRunningStatistics, SparseRunningStatistics};
 use legume_numeric::matrix::traits::RunningStatOps;
-use legume_numeric::matrix::utils::partition_by_membership;
 use log::warn;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 // The axis every histogram reads values on: legume-tui's with the views
@@ -127,24 +127,27 @@ pub fn collect_row_stat_across_vec(
     Ok(row_stat)
 }
 
+/// Group names, each beside its row statistics.
+pub type GroupRowStats = (Vec<Box<str>>, Vec<SparseRunningStatistics<f32>>);
+
 /// collect row statistics for each group of columns
 /// * `data` - `SparseIo`
 /// * `column_membership` - a hashmap assign columns to groups
 /// * `block_size` - a block size for each parallelized job
-#[allow(clippy::type_complexity)]
 pub fn collect_stratified_row_stat_across_vec(
     data: &SparseIoVec,
     column_membership: &HashMap<Box<str>, Box<str>>,
     block_size: Option<usize>,
-) -> anyhow::Result<(Vec<Box<str>>, Vec<SparseRunningStatistics<f32>>)> {
+) -> anyhow::Result<GroupRowStats> {
+    // Columns without a group are left out, not pooled into a group of
+    // their own; groups come in name order.
     let column_names = data.column_names()?;
-    let default = "".to_string().into_boxed_str();
-    let membership = column_names
-        .into_iter()
-        .map(|k| column_membership.get(&k).unwrap_or(&default).clone())
-        .collect::<Vec<_>>();
-
-    let partitions = partition_by_membership(&membership, None);
+    let mut partitions: BTreeMap<Box<str>, Vec<usize>> = BTreeMap::new();
+    for (j, k) in column_names.iter().enumerate() {
+        if let Some(g) = column_membership.get(k) {
+            partitions.entry(g.clone()).or_default().push(j);
+        }
+    }
     let mut group_names = Vec::with_capacity(partitions.len());
     let mut group_stats = Vec::with_capacity(partitions.len());
     let num_features = data.num_rows();
