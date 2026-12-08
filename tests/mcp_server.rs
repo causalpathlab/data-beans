@@ -1027,3 +1027,140 @@ fn a_person_follows_the_server_and_leaves_the_agent_a_note() {
         _ => panic!("o opens the subset"),
     }
 }
+
+/// `to_h5ad` through the server: `X` as the cells x features CSR of the
+/// backend, obs and var named after it, the given obs columns in cell
+/// order, obsm["spatial"] from two of them, and back through `from-h5ad`
+/// unchanged.
+#[cfg(feature = "hdf5")]
+#[test]
+fn a_backend_exports_to_anndata_with_its_metadata_and_coordinates() {
+    use hdf5::types::VarLenUnicode;
+    fn strings(f: &hdf5::File, path: &str) -> Vec<String> {
+        f.dataset(path)
+            .unwrap()
+            .read_raw::<VarLenUnicode>()
+            .unwrap()
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+    // X's CSR arrays as numbers, whatever integer width they were stored in.
+    fn csr(f: &hdf5::File) -> (Vec<i64>, Vec<i64>, Vec<f32>) {
+        let ints = |p: &str| f.dataset(p).unwrap().read_raw::<i64>().unwrap();
+        (
+            ints("X/indptr"),
+            ints("X/indices"),
+            f.dataset("X/data").unwrap().read_raw::<f32>().unwrap(),
+        )
+    }
+
+    let (dir, mut c) = setup();
+    let at = |p: &str| dir.path().join(p);
+    // Listed out of cell order, so the columns must be aligned by name.
+    std::fs::write(
+        at("cells.tsv"),
+        "cell\ttype\tx\ty\nC3\tt3\t3.5\t30\nC0\tt0\t0.5\t0\nC2\tt2\t2.5\t20\nC1\tt1\t1.5\t10\n",
+    )
+    .unwrap();
+    std::fs::write(at("short.tsv"), "cell\tx\ty\nC0\t1\t2\n").unwrap();
+    // Two columns named x: obs cannot hold both, found only once writing.
+    std::fs::write(at("twice.tsv"), "cell\tx\tx\nC0\t1\t2\n").unwrap();
+
+    let v = c
+        .call(
+            "to_h5ad",
+            json!({ "data": "base.zarr.zip", "out": "a.h5ad", "obs": "cells.tsv", "spatial": ["x", "y"] }),
+        )
+        .unwrap();
+    assert!(v["written"].as_str().unwrap().ends_with("a.h5ad"));
+
+    let f = hdf5::File::open(at("a.h5ad")).unwrap();
+    // Row i of the backend is non-zero in column i mod 4, with count i + 1.
+    let x = (
+        vec![0, 2, 4, 5, 6],
+        vec![0, 4, 1, 5, 2, 3],
+        vec![1.0, 5.0, 2.0, 6.0, 3.0, 4.0],
+    );
+    assert_eq!(csr(&f), x);
+    assert_eq!(strings(&f, "obs/_index"), ["C0", "C1", "C2", "C3"]);
+    assert_eq!(
+        strings(&f, "var/_index"),
+        ["MT-CO1", "MT-ND1", "G2", "G3", "G4", "G5"]
+    );
+    assert_eq!(strings(&f, "obs/type"), ["t0", "t1", "t2", "t3"]);
+    let spatial = f.dataset("obsm/spatial").unwrap();
+    assert_eq!(spatial.shape(), [4, 2]);
+    assert_eq!(
+        spatial.read_raw::<f64>().unwrap(),
+        [0.5, 0.0, 1.5, 10.0, 2.5, 20.0, 3.5, 30.0]
+    );
+    drop(f);
+
+    // Back through from-h5ad and out again: the same X and names.
+    c.call(
+        "import",
+        json!({ "command": "from-h5ad", "input": "a.h5ad", "out": "back" }),
+    )
+    .unwrap();
+    c.call(
+        "to_h5ad",
+        json!({ "data": "back.zarr.zip", "out": "b.h5ad" }),
+    )
+    .unwrap();
+    let g = hdf5::File::open(at("b.h5ad")).unwrap();
+    assert_eq!(csr(&g), x);
+    assert_eq!(strings(&g, "obs/_index"), ["C0", "C1", "C2", "C3"]);
+    assert_eq!(
+        strings(&g, "var/_index"),
+        ["MT-CO1", "MT-ND1", "G2", "G3", "G4", "G5"]
+    );
+    assert!(g.group("obsm").is_err(), "no obsm unless asked for");
+
+    let refused = |c: &mut Client, args: Value, why: &str| {
+        let e = c.call("to_h5ad", args).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(
+        &mut c,
+        json!({ "data": "base.zarr.zip", "out": "a.h5ad" }),
+        "not replacing",
+    );
+    refused(
+        &mut c,
+        json!({ "data": "base.zarr.zip", "out": "c.anndata" }),
+        "is a .h5ad file",
+    );
+    refused(
+        &mut c,
+        json!({ "data": "base.zarr.zip", "out": "c.h5ad", "spatial": ["x", "y"] }),
+        "--obs",
+    );
+    refused(
+        &mut c,
+        json!({ "data": "base.zarr.zip", "out": "c.h5ad", "obs": "cells.tsv", "spatial": ["x"] }),
+        "two obs columns",
+    );
+    refused(
+        &mut c,
+        json!({ "data": "base.zarr.zip", "out": "c.h5ad", "obs": "cells.tsv", "spatial": ["x", "z"] }),
+        "no column `z`",
+    );
+    // Three cells the table does not name have no coordinates.
+    refused(
+        &mut c,
+        json!({ "data": "base.zarr.zip", "out": "d.h5ad", "obs": "short.tsv", "spatial": ["x", "y"] }),
+        "3 of 4 cells",
+    );
+    let e = c
+        .call(
+            "to_h5ad",
+            json!({ "data": "base.zarr.zip", "out": "e.h5ad", "obs": "twice.tsv" }),
+        )
+        .unwrap_err();
+    assert!(e.contains("failed"), "{e}");
+    // A refused or failed export leaves no file behind.
+    for f in ["c.h5ad", "d.h5ad", "e.h5ad", "e.h5ad.part"] {
+        assert!(!at(f).exists(), "{f}");
+    }
+}

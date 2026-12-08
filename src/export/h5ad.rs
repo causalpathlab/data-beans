@@ -31,6 +31,10 @@ pub struct H5adExport {
     /// against the row names; the other columns become `var` columns, `NA`
     /// where unmatched or ambiguous.
     pub var: Option<Box<str>>,
+    /// Two `obs` columns, x then y, written as the cells' coordinates in
+    /// `obsm["spatial"]` (where squidpy, SpatialDM and COMMOT look). Every
+    /// cell needs a finite number in both.
+    pub spatial: Option<[Box<str>; 2]>,
 }
 
 /// Where `to-h5ad` writes for the backend `data_file`: `output`, given one,
@@ -81,6 +85,23 @@ pub fn to_h5ad(
         anyhow::bail!("column name count {} != ncol {}", col_names.len(), ncol);
     }
 
+    // The tables and coordinates first, so most bad input fails before
+    // any file is made (they stay resident beside the CSC: the preload
+    // budget does not count them).
+    let aligned = |tsv: Option<&str>, names: &[Box<str>], barcode_fallback: bool| {
+        tsv.map_or_else(
+            || Ok((vec![], vec![])),
+            |path| load_aligned_metadata(path, names, barcode_fallback),
+        )
+    };
+    let obs = aligned(opts.obs.as_deref(), &col_names, true)?;
+    let var = aligned(opts.var.as_deref(), &row_names, false)?;
+    let coords = match (&opts.spatial, opts.obs.as_deref()) {
+        (None, _) => None,
+        (Some(_), None) => anyhow::bail!("--spatial names obs columns: give --obs"),
+        (Some(xy), Some(path)) => Some(spatial_coordinates(&obs, xy, path)?),
+    };
+
     // Load the CSC (`/by_column`) arrays; they map directly onto X = CSR.
     //
     // This export is BUILT on the preloaded arrays — there is no streaming
@@ -101,20 +122,31 @@ pub fn to_h5ad(
     debug_assert_eq!(indptr.len(), ncol + 1);
     debug_assert_eq!(indices.len(), values.len());
 
-    let file = hdf5::File::create(output)?;
+    // Written under a temporary name and renamed once whole: a file
+    // stopped half way (an error, a job cancelled) is never `output`.
+    let part = format!("{output}.part");
+    let write = || -> anyhow::Result<()> {
+        let file = hdf5::File::create(&part)?;
 
-    // Root: mark as an AnnData container.
-    write_str_attr(&file, "encoding-type", "anndata")?;
-    write_str_attr(&file, "encoding-version", "0.1.0")?;
+        // Root: mark as an AnnData container.
+        write_encoding(&file, "anndata", "0.1.0")?;
 
-    // X: csr_matrix of shape [n_obs = ncol, n_var = nrow].
-    write_csr_x(&file, ncol, nrow, indptr, indices, values)?;
+        // X: csr_matrix of shape [n_obs = ncol, n_var = nrow].
+        write_csr_x(&file, ncol, nrow, indptr, indices, values)?;
 
-    // obs (cells) and var (features) dataframes.
-    write_dataframe(&file, "obs", &col_names, opts.obs.as_deref(), true)?;
-    write_dataframe(&file, "var", &row_names, opts.var.as_deref(), false)?;
-
-    file.flush()?;
+        // obs (cells) and var (features) dataframes.
+        write_dataframe(&file, "obs", &col_names, &obs)?;
+        write_dataframe(&file, "var", &row_names, &var)?;
+        if let Some(coords) = &coords {
+            write_obsm_spatial(&file, ncol, coords)?;
+        }
+        Ok(file.flush()?)
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    std::fs::rename(&part, output)?;
     info!(
         "done: {} ({} obs x {} var, {} non-zeros)",
         output, ncol, nrow, nnz
@@ -132,8 +164,7 @@ fn write_csr_x(
     values: &[f32],
 ) -> anyhow::Result<()> {
     let x = file.create_group("X")?;
-    write_str_attr(&x, "encoding-type", "csr_matrix")?;
-    write_str_attr(&x, "encoding-version", "0.1.0")?;
+    write_encoding(&x, "csr_matrix", "0.1.0")?;
     x.new_attr::<i64>()
         .shape([2])
         .create("shape")?
@@ -173,31 +204,68 @@ fn write_index_arrays<T: H5Type>(
     Ok(())
 }
 
+/// The cells' coordinates, x then y per cell, from the obs columns `xy`.
+fn spatial_coordinates(
+    (names, columns): &AlignedMetadata,
+    xy: &[Box<str>; 2],
+    obs: &str,
+) -> anyhow::Result<Vec<f64>> {
+    let column = |name: &str| {
+        names
+            .iter()
+            .position(|c| &**c == name)
+            .map(|j| &columns[j])
+            .ok_or_else(|| anyhow::anyhow!("--spatial: no column `{name}` in {obs}"))
+    };
+    // Each column as numbers, every cell's a finite one.
+    let numbers = |name: &str| -> anyhow::Result<Vec<f64>> {
+        let column = column(name)?;
+        let v: Vec<f64> = column
+            .iter()
+            .filter_map(|v| v.parse::<f64>().ok().filter(|x| x.is_finite()))
+            .collect();
+        let bad = column.len() - v.len();
+        anyhow::ensure!(
+            bad == 0,
+            "--spatial: {bad} of {} cells have no number in `{name}` (unmatched in {obs}, listed there on rows that differ, or not numeric)",
+            column.len()
+        );
+        Ok(v)
+    };
+    let (x, y) = (numbers(&xy[0])?, numbers(&xy[1])?);
+    Ok(x.into_iter().zip(y).flat_map(|(x, y)| [x, y]).collect())
+}
+
+/// Write `/obsm/spatial`, the `n_obs x 2` array `coords` (row-major).
+fn write_obsm_spatial(file: &hdf5::File, n_obs: usize, coords: &[f64]) -> anyhow::Result<()> {
+    let obsm = file.create_group("obsm")?;
+    write_encoding(&obsm, "dict", "0.1.0")?;
+    let ds = obsm
+        .new_dataset::<f64>()
+        .shape([n_obs, 2])
+        .create("spatial")?;
+    ds.write_raw(coords)?;
+    write_encoding(&ds, "array", "0.2.0")?;
+    Ok(())
+}
+
 /// Write an AnnData `dataframe` group (`obs` or `var`).
 ///
 /// * `index` — the observation / variable names (`_index` dataset).
-/// * `meta_tsv` — optional metadata to align onto `index` and add as columns.
-/// * `barcode_fallback` — when matching `meta_tsv` keys, also match a cell
-///   named `barcode@donor` (as data-beans names multi-donor cells) by its
-///   barcode and donor, or by its barcode alone.
+/// * `(col_names, columns)` — metadata aligned onto `index`
+///   ([`load_aligned_metadata`]), added as columns.
 fn write_dataframe(
     file: &hdf5::File,
     name: &str,
     index: &[Box<str>],
-    meta_tsv: Option<&str>,
-    barcode_fallback: bool,
+    (col_names, columns): &AlignedMetadata,
 ) -> anyhow::Result<()> {
     let group = file.create_group(name)?;
-    write_str_attr(&group, "encoding-type", "dataframe")?;
-    write_str_attr(&group, "encoding-version", "0.2.0")?;
+    write_encoding(&group, "dataframe", "0.2.0")?;
     write_str_attr(&group, "_index", "_index")?;
 
     write_string_array(&group, "_index", index)?;
 
-    let (col_names, columns) = match meta_tsv {
-        Some(path) => load_aligned_metadata(path, index, barcode_fallback)?,
-        None => (vec![], vec![]),
-    };
     for (cname, col) in col_names.iter().zip(columns.iter()) {
         write_string_array(&group, cname, col)?;
     }
@@ -353,6 +421,12 @@ pub(crate) fn write_str_attr(loc: &hdf5::Location, name: &str, value: &str) -> a
     Ok(())
 }
 
+/// Write AnnData's `encoding-type` and `encoding-version` attributes.
+fn write_encoding(loc: &hdf5::Location, ty: &str, version: &str) -> anyhow::Result<()> {
+    write_str_attr(loc, "encoding-type", ty)?;
+    write_str_attr(loc, "encoding-version", version)
+}
+
 /// Create a gzip-compressed 1-D numeric dataset and write `data` into it.
 /// Falls back to a plain contiguous dataset when empty (a chunked layout
 /// needs a non-zero chunk size).
@@ -388,8 +462,7 @@ fn write_string_array(group: &hdf5::Group, name: &str, values: &[Box<str>]) -> a
         .shape(encoded.len())
         .create(name)?;
     ds.write_raw(&encoded)?;
-    write_str_attr(&ds, "encoding-type", "string-array")?;
-    write_str_attr(&ds, "encoding-version", "0.2.0")?;
+    write_encoding(&ds, "string-array", "0.2.0")?;
     Ok(())
 }
 
