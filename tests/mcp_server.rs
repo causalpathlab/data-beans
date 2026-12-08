@@ -667,7 +667,9 @@ enum Want {
 #[test]
 fn every_tool_answers_or_refuses_as_it_should() {
     use Want::{Ok, Refused};
-    let (_dir, mut c) = setup();
+    let (dir, mut c) = setup();
+    std::fs::write(dir.path().join("g.tsv"), "C0\tA\nC1\tA\nC2\tB\nC3\tB\n").unwrap();
+    std::fs::write(dir.path().join("unnamed.tsv"), "X0\tA\n").unwrap();
 
     // Every schema is an object whose required keys are among its properties.
     let tools = c.request("tools/list", json!({}));
@@ -729,6 +731,46 @@ fn every_tool_answers_or_refuses_as_it_should() {
             "statistics",
             json!({ "data": ["base.zarr.zip"], "axis": "rows", "out": "s.parquet" }),
             Refused("not replacing"),
+        ),
+        (
+            "statistics",
+            json!({ "data": ["base.zarr.zip"], "axis": "rows", "groups": "g.tsv", "out": "g.parquet" }),
+            Ok(|v| v["written"].as_str().unwrap().ends_with("g.parquet")),
+        ),
+        (
+            "statistics",
+            json!({ "data": ["base.zarr.zip"], "axis": "rows", "groups": "g.tsv" }),
+            Refused("give `out`"),
+        ),
+        (
+            "statistics",
+            json!({ "data": ["base.zarr.zip"], "axis": "columns", "groups": "g.tsv", "out": "h.parquet" }),
+            Refused("set `axis` to rows"),
+        ),
+        (
+            "statistics",
+            json!({ "data": ["base.zarr.zip"], "axis": "rows", "delimiter": "@" }),
+            Refused("goes with `groups`"),
+        ),
+        (
+            "statistics",
+            json!({ "data": ["base.zarr.zip"], "axis": "rows", "groups": "g.tsv", "out": "h.parquet", "row_pattern": "^MT-" }),
+            Refused("`row_pattern` does not go with `groups`"),
+        ),
+        (
+            "statistics",
+            json!({ "data": ["base.zarr.zip"], "axis": "rows", "groups": "g.tsv", "out": "h.parquet", "delimiter": 1 }),
+            Refused("delimiter"),
+        ),
+        (
+            "statistics",
+            json!({ "data": ["base.zarr.zip"], "axis": "rows", "groups": "unnamed.tsv", "out": "h.parquet" }),
+            Refused("no column"),
+        ),
+        (
+            "statistics",
+            json!({ "data": ["base.zarr.zip"], "axis": "rows", "groups": "g.tsv", "out": "h.parquet", "figure": false }),
+            Ok(|v| v["written"].as_str().unwrap().ends_with("h.parquet")),
         ),
         (
             "values",

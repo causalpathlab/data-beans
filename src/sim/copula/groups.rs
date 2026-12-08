@@ -88,7 +88,7 @@ impl CellGroups {
             })
             .unwrap_or(false);
         let membership = if paired {
-            Membership::from_file(path, 0, 1, true)?
+            Membership::from_file(path, 0, 1, false)?
         } else {
             Membership::from_file_positional(path, &cells)?
         };
