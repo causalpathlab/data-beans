@@ -56,7 +56,7 @@ pub struct FidelityReport {
 }
 
 /// Where the fidelity report of an output `prefix` goes:
-/// `{prefix}.fidelity.json`. Multiome modalities pass `{out}.{modality}`.
+/// `{prefix}.fidelity.json`.
 pub fn report_path(prefix: &str) -> String {
     format!("{prefix}.fidelity.json")
 }

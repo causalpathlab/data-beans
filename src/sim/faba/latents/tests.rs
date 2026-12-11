@@ -1,6 +1,9 @@
 //! Unit tests for the trajectory (velocity) cell-state generator.
 
-use super::{sample_all, sample_dirichlet, sample_trajectory_topics, traj_theta};
+use super::{
+    sample_all, sample_dirichlet, sample_dominant_topic_proportions, sample_trajectory_topics,
+    traj_theta,
+};
 use crate::sim::faba::FabaArgs;
 use clap::Parser;
 use rand::SeedableRng;
@@ -158,4 +161,21 @@ fn future_leads_current_and_saturates_at_terminus() {
         term < mid,
         "terminal velocity ({term}) should fade below mid ({mid})"
     );
+}
+
+/// θ is column-stochastic and each cell's dominant topic carries
+/// `pve + (1 − pve)/K`.
+#[test]
+fn dominant_proportions_are_proportions() {
+    for &(k, pve) in &[(10usize, 0.8f32), (8, 0.5), (3, 0.0), (1, 0.3)] {
+        let n = 25;
+        let theta = sample_dominant_topic_proportions(k, n, pve, 5);
+        for j in 0..n {
+            let sum: f32 = theta.column(j).sum();
+            assert!((sum - 1.0).abs() < 1e-5, "K={k}: column sums to {sum}");
+            let top = theta.column(j).max();
+            let want = pve + (1.0 - pve) / k as f32;
+            assert!((top - want).abs() < 1e-5, "dominant {top} vs {want}");
+        }
+    }
 }
