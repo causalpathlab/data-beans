@@ -1,5 +1,5 @@
 //! Count sampler shared by the reference-mode simulators (`topic
-//! --reference` and the multiome reference mode).
+//! --reference` and `trajectory --reference`).
 //!
 //! Per synthetic cell `j` and active gene `g`:
 //!
@@ -70,7 +70,7 @@ const MIN_TOPIC_VARIANCE: f64 = 1e-8;
 /// `√pve_topic`, capped per gene by its reference dispersion.
 pub enum CellTerm<'a> {
     /// z-scored `log(β·θ_j)` ([`standardized_log_topic`]) from gene × topic
-    /// loadings (`β`, or `γ ⊙ β` in the multiome) and topic × cell
+    /// loadings `β` and topic × cell
     /// proportions `θ`.
     Topics {
         dict_dk: &'a DMatrix<f32>,

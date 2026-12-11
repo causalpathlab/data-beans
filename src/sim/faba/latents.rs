@@ -4,12 +4,13 @@
 
 use log::info;
 use nalgebra::DMatrix;
-use rand::Rng;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use rand_distr::{Distribution, Normal, Uniform};
+use rayon::prelude::*;
 
 use super::{default_substrate_weights, FabaArgs, MODALITIES, N_SUBSTRATE_FEATURES};
 use crate::sim::core::sample_lognormal_dictionary;
-use crate::sim::multiome::sample_nested_topic_proportions;
 
 /// Ground-truth latents for the faba simulator. One owner; passed by
 /// reference everywhere downstream so we never duplicate big matrices.
@@ -243,8 +244,7 @@ pub fn sample_all(args: &FabaArgs, pi_meas: &[f32], rng: &mut impl Rng) -> anyho
             Some(traj.branch),
         )
     } else {
-        let (theta, _) =
-            sample_nested_topic_proportions(k, 1, n, args.pve_topic, 1.0, rng.next_u64());
+        let theta = sample_dominant_topic_proportions(k, n, args.pve_topic, rng.next_u64());
         (theta, None, None, None)
     };
 
@@ -428,6 +428,24 @@ fn sample_dirichlet(k: usize, alpha: f32, rng: &mut impl Rng) -> anyhow::Result<
     let dist = rand_distr::multi::Dirichlet::new(&alphas)
         .map_err(|e| anyhow::anyhow!("Dirichlet({alpha} · 1_{k}): {e}"))?;
     Ok(dist.sample(rng).into_iter().map(|x| x as f32).collect())
+}
+
+/// Sample topic proportions θ[K, N] with one dominant topic per cell.
+///
+/// Cell `j` draws its dominant topic `k*` from its own `StdRng` seeded
+/// `rseed + j`; `θ[k*, j] = pve + (1 − pve)/K` and `(1 − pve)/K` elsewhere,
+/// so every column sums to 1.
+fn sample_dominant_topic_proportions(k: usize, n: usize, pve: f32, rseed: u64) -> DMatrix<f32> {
+    let pve = pve.clamp(0.0, 1.0);
+    let bg = (1.0 - pve) / k.max(1) as f32;
+    let dominant: Vec<usize> = (0..n)
+        .into_par_iter()
+        .map(|j| {
+            let mut rng = StdRng::seed_from_u64(rseed.wrapping_add(j as u64));
+            Uniform::new(0, k).unwrap().sample(&mut rng)
+        })
+        .collect();
+    DMatrix::from_fn(k, n, |kk, j| if kk == dominant[j] { pve + bg } else { bg })
 }
 
 #[cfg(test)]

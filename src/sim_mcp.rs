@@ -36,8 +36,8 @@ pairs furthest off. Look at it before using a simulation as ground truth.
 3. simulate_trajectory puts cells on a lineage tree with a pseudotime each \
 and moves a share of genes along smooth curves, synthetic or from a reference; \
 the cells' branch, pseudotime and lineages are written as ground truth.
-4. simulate runs any simulator (topic, trajectory, multimodal, multiome, bulk, \
-faba) with command-line `options`; command_help lists a command's options.
+4. simulate runs any simulator (topic, trajectory, multimodal, bulk, faba) \
+with command-line `options`; command_help lists a command's options.
 
 Outputs go to `out`, a prefix no existing file starts with; leave it out and \
 a new name in today's results folder is used. Pass `background` for a big \
@@ -46,14 +46,7 @@ run: a job id comes back at once, followed with job_status / job_wait.";
 /// Gene and pair gaps `fidelity` returns per kind at most.
 const MAX_TOP: usize = 100;
 
-const COMMANDS: [&str; 6] = [
-    "topic",
-    "trajectory",
-    "multimodal",
-    "multiome",
-    "bulk",
-    "faba",
-];
+const COMMANDS: [&str; 5] = ["topic", "trajectory", "multimodal", "bulk", "faba"];
 
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required })
@@ -138,7 +131,7 @@ fn tools() -> Vec<ToolSpec> {
         ),
         ToolSpec::new(
             "simulate",
-            "Run one simulator with command-line `options`: topic (log-normal topic model, or `--reference` mode), trajectory (lineage tree with pseudotime), multimodal, multiome (paired ATAC + RNA), bulk (deconvolution pseudo-bulk) or faba (RNA modification tracks). Returns the files written.",
+            "Run one simulator with command-line `options`: topic (log-normal topic model, or `--reference` mode), trajectory (lineage tree with pseudotime), multimodal, bulk (deconvolution pseudo-bulk) or faba (RNA modification tracks). Returns the files written.",
             schema(
                 json!({
                     "command": { "type": "string", "enum": COMMANDS },
@@ -359,16 +352,14 @@ fn run(cx: &Call, args: &Value, command: &str, argv: Vec<String>, what: &str) ->
     }
     cx.run_making(cmd, &planned, what)?;
     let written = written_with(&out)?;
-    // Topic writes `{out}.fidelity.json`, multiome one per modality.
-    let reports: Vec<&String> = written
+    // A reference-mode topic or trajectory run writes `{out}.fidelity.json`.
+    let report = written
         .iter()
-        .filter(|f| f.ends_with(".fidelity.json"))
-        .collect();
+        .find(|f| f.ends_with(".fidelity.json"))
+        .cloned();
     let mut v = json!({ "out": out, "written": written });
-    if let [one] = reports.as_slice() {
-        v["fidelity_report"] = json!(one);
-    } else if !reports.is_empty() {
-        v["fidelity_reports"] = json!(reports);
+    if let Some(report) = report {
+        v["fidelity_report"] = json!(report);
     }
     Ok(v)
 }
@@ -451,18 +442,9 @@ fn fidelity(args: &Value) -> Result<Value> {
     let path = if given.ends_with(".json") {
         given.to_string()
     } else {
-        // A topic run's report, or the one report of a multiome run.
-        let topic = fidelity::report_path(given);
-        let found: Vec<String> = written_with(given)?
-            .into_iter()
-            .filter(|f| f.ends_with(".fidelity.json"))
-            .collect();
-        match found.as_slice() {
-            _ if Path::new(&topic).exists() => topic,
-            [one] => one.clone(),
-            [] => anyhow::bail!("no fidelity report starts with {given}"),
-            many => anyhow::bail!("{given} has several fidelity reports; name one: {many:?}"),
-        }
+        let path = fidelity::report_path(given);
+        anyhow::ensure!(Path::new(&path).exists(), "no fidelity report at {path}");
+        path
     };
     let top = match args.get("top") {
         None | Some(Value::Null) => 10,

@@ -6,7 +6,6 @@ use data_beans::sim::handlers::{
     fidelity_report_path, run_simulate, run_simulate_multimodal, RunSimulateArgs,
     RunSimulateMultimodalArgs,
 };
-use data_beans::sim::multiome::{fidelity_report_paths, run_multiome, MultiomeArgs};
 use data_beans::sim::trajectory::run::{
     fidelity_report_path as trajectory_report_path, run_trajectory, TrajectoryArgs,
 };
@@ -32,73 +31,66 @@ fn main() -> anyhow::Result<()> {
             .ok();
     }
 
-    // A reference-mode run's fidelity reports, and whether `--view` asked
-    // to open them.
-    let (reports, view) = match &cli.commands {
+    // A reference-mode run's fidelity report, and whether `--view` asked
+    // to open it.
+    let (report, view) = match &cli.commands {
         Commands::Topic(args) => {
             run_simulate(args)?;
-            (fidelity_report_path(args).into_iter().collect(), args.view)
+            (fidelity_report_path(args), args.view)
         }
         Commands::Trajectory(args) => {
             run_trajectory(args)?;
-            (
-                trajectory_report_path(args).into_iter().collect(),
-                args.view,
-            )
+            (trajectory_report_path(args), args.view)
         }
         Commands::Bulk(args) => {
             generate_convoluted_data(args)?;
-            (Vec::new(), false)
+            (None, false)
         }
         Commands::Multimodal(args) => {
             run_simulate_multimodal(args)?;
-            (Vec::new(), false)
-        }
-        Commands::Multiome(args) => {
-            run_multiome(args)?;
-            (fidelity_report_paths(args), args.view)
+            (None, false)
         }
         Commands::Faba(args) => {
             run_faba(args)?;
-            (Vec::new(), false)
+            (None, false)
         }
-        Commands::View(args) => return view_reports(std::slice::from_ref(&args.report)),
+        Commands::View(args) => return view_report(&args.report),
         #[cfg(feature = "mcp")]
         Commands::Mcp => return sim_mcp::run_mcp(),
     };
-    for path in &reports {
+    if let Some(path) = &report {
         eprintln!("fidelity report: {path} (open with `data-beans-sim view {path}`)");
     }
     if view {
         // The simulation's outputs are written: a view that cannot open is
         // a note, not a failure.
-        if reports.is_empty() {
-            eprintln!("no fidelity report to view: --view draws reference-mode runs only");
-        } else if let Err(e) = view_reports(&reports) {
-            eprintln!("{e}");
+        match &report {
+            None => eprintln!("no fidelity report to view: --view draws reference-mode runs only"),
+            Some(path) => {
+                if let Err(e) = view_report(path) {
+                    eprintln!("{e}");
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// Open the fidelity view of each report in turn (`q` moves on); an error
-/// when there is no terminal to draw it on.
+/// Open the fidelity view of a report; an error when there is no terminal
+/// to draw it on.
 #[cfg(feature = "tui")]
-fn view_reports(reports: &[String]) -> anyhow::Result<()> {
+fn view_report(path: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         data_beans::interactive::tui_available(),
-        "the fidelity view needs a terminal; the reports are written: {reports:?}"
+        "the fidelity view needs a terminal; the report is written: {path}"
     );
-    for path in reports {
-        data_beans::interactive::sim_tui::view_fidelity(path)?;
-    }
-    Ok(())
+    data_beans::interactive::sim_tui::view_fidelity(path)
 }
 
 #[cfg(not(feature = "tui"))]
-fn view_reports(reports: &[String]) -> anyhow::Result<()> {
+fn view_report(path: &str) -> anyhow::Result<()> {
     anyhow::bail!(
-        "data-beans-sim was built without the `tui` feature; the reports are written: {reports:?}"
+        "data-beans-sim was built without the `tui` feature; the report is written: {path}"
     )
 }
 
@@ -240,46 +232,6 @@ enum Commands {
     Multimodal(RunSimulateMultimodalArgs),
 
     #[command(
-        about = "Paired ATAC + RNA simulator: cell types switch peaks on/off,\n\
-                 genes inherit their enhancers (two-step), with peak-gene ground truth",
-        long_about = "Synthetic mode, used when no `--reference-*` is given.\n\
-                      It is a two-step generative model. Cis links are cell-type-INVARIANT.\n\
-                      Cell-type-specific expression arises because upstream peaks switch on and off per cell type.\n\
-                      \n\
-                      Step 1 — ATAC from topics. Per cell j, topic mix θ_j (concentration\n\
-                      --topic-concentration). Each peak p:\n\
-                      \u{20} A_pj = base_p + σ·( √π_topic·T_p + √π_priv·P_p + √π_noise·N_p [+ batch] )\n\
-                      \u{20} T = std(log(β_p·θ))  cell-type on/off;  P = peak-PRIVATE fluctuation\n\
-                      \u{20} peak budget {topic, private, noise, batch} normalized to 1\n\
-                      --invariant-causal-fraction sets a share of causal peaks\n\
-                      to be topic-invariant, so purely private.\n\
-                      Their links are cleanly recoverable.\n\
-                      \n\
-                      Step 2 — RNA conditional on enhancers.\n\
-                      A linked gene inherits its causal peaks' signal,\n\
-                      sig = √π_topic·T + √π_priv·P, via an invariant cis link:\n\
-                      \u{20} E_gj = σ·( √pve_cis·std(Σ_{p∈M_g} sig_p) + √(1−pve_cis)·N_g [+ batch] ) The gene has no topic path of its own.\n\
-                      Cell-type specificity propagates through its peaks.\n\
-                      Unlinked genes are noise. Counts are Poisson(depth·softmax).\n\
-                      \n\
-                      Identifiability. Only an enhancer's PRIVATE part reaches its gene.\n\
-                      Co-active bystanders share only T. So --pve-private is the recoverability dial.\n\
-                      --pve-cis sets the gene's cis-dependence strength.\n\
-                      Ground truth is M[G,P].\n\
-                      \n\
-                      Reference mode uses `--reference-rna` or `--reference-atac`.\n\
-                      Each modality with a reference draws from its features' reference count\n\
-                      distributions (Poisson mixtures), coupled by depth and a latent copula.\n\
-                      A modality without one keeps its synthetic step.\n\
-                      A normalized {topic, noise, batch} budget weights the log-rate;\n\
-                      there is no cis term.\n\
-                      Reference row counts override --n-genes and --n-peaks.\n\
-                      \n\
-                      See data-beans-sim/docs/multiome.md for the full derivation."
-    )]
-    Multiome(MultiomeArgs),
-
-    #[command(
         about = "RNA modification + processing simulator (counts + m6A + A-to-I + APA)",
         long_about = "Generate sparse per-track count matrices.\n\
                       They are shaped like a `faba all` run.\n\
@@ -310,9 +262,8 @@ enum Commands {
     #[command(
         about = "Draw a reference-mode simulation against its reference (terminal view)",
         long_about = "Open the fidelity view of a reference-mode simulation.\n\
-                      `topic --reference`, `trajectory --reference` and `multiome --reference-*`\n\
-                      write a report,\n\
-                      `{output}.fidelity.json` (`{out}.{rna,atac}.fidelity.json` for multiome).\n\
+                      `topic --reference` and `trajectory --reference` write a report,\n\
+                      `{output}.fidelity.json`.\n\
                       The view shows a summary table, library-size and detected-gene histograms,\n\
                       per-gene mean, variance and zero fraction against the reference,\n\
                       and the gene-gene correlation of the densest copula genes.\n\

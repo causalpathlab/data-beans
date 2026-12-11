@@ -171,8 +171,8 @@ impl GlobalCopulaFit {
     }
 }
 
-/// The reference-fit settings `topic --reference` and `multiome
-/// --reference-*` share, on the command line.
+/// The reference-fit settings `topic --reference` and `trajectory
+/// --reference` share, on the command line.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ReferenceFitArgs {
     #[arg(
@@ -221,7 +221,7 @@ pub struct ReferenceFitArgs {
         default_value_t = false,
         help = "Do not couple features to a per-cell depth (reference mode)",
         long_help = "Do not couple features to a per-cell depth.\n\
-                     By default each cell draws a depth coordinate (one per modality), and\n\
+                     By default each cell draws a depth coordinate, and\n\
                      every feature follows it as strongly as it follows library size in the\n\
                      reference, so library sizes and detected features vary as the\n\
                      reference's do. With this flag every cell has the same expected depth.\n\
@@ -239,7 +239,7 @@ pub struct ReferenceFitArgs {
 
     #[arg(
         long,
-        help = "Cell groups the reference is fitted in (1: one population) [topic: 8; trajectory, multiome: 1]",
+        help = "Cell groups the reference is fitted in (1: one population) [topic: 8; trajectory: 1]",
         long_help = "Cell groups the reference is fitted in, found by k-means on the leading\n\
                      principal components of its HVGs. Each group gets its own count\n\
                      distributions and depth coupling, and simulated cells are drawn group by\n\
@@ -248,9 +248,8 @@ pub struct ReferenceFitArgs {
                      Each cell's group is written to `{output}.ref_group.gz`.\n\
                      Groups of fewer than 100 cells join their nearest. 1 fits one\n\
                      population. The default is 8 for `topic`, and 1 for `trajectory`,\n\
-                     whose tree is meant to be the cells' structure (more groups cross the\n\
-                     reference's cell types with it), and for `multiome`, whose modalities\n\
-                     would each draw a cell's group on their own.\n\
+                     whose tree is meant to be the cells' structure\n\
+                     (more groups cross the reference's cell types with it).\n\
                      This is used only with a reference."
     )]
     pub reference_groups: Option<usize>,

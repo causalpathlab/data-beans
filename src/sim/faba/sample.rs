@@ -1,15 +1,16 @@
 //! Per-modality log-rate assembly and Poisson sampling.
 //!
-//! Reuses `multiome/sample.rs::sample_poisson_from_logits` which softmaxes
-//! per-cell columns and scales by `depth_j` — that's what we want here
-//! since the simulator targets per-modality library sizes, with all of
-//! `α`, `μ`, `r` contributing relative per-row weights.
+//! `sample_poisson_from_logits` softmaxes per-cell columns and scales by
+//! `depth_j`: the simulator targets per-modality library sizes, with `α`,
+//! `μ` and `r` contributing relative per-row weights.
 
 use nalgebra::DMatrix;
+use rand::prelude::*;
+use rand_distr::Poisson;
+use rayon::prelude::*;
 
 use super::latents::Latents;
 use super::MODALITIES;
-use crate::sim::multiome::sample_poisson_from_logits;
 
 const EPS_LOG: f32 = 1e-12;
 const NEG_BIG: f32 = -50.0;
@@ -233,4 +234,71 @@ fn build_log_modifier_rate(
         }
     }
     log_r
+}
+
+/// Sample Poisson counts from a per-(feature, cell) log-rate `logits_dn`.
+///
+/// Each cell follows a multinomial-Poisson: softmax the cell's column over
+/// features (numerically stable), scale by the cell's library size `depth_j`,
+/// and draw `Poisson(depth_j · p_fj)` per feature. The softmax fixes the
+/// expected library at `depth_j`, so `logits` govern only the relative
+/// per-feature rates.
+fn sample_poisson_from_logits(
+    logits_dn: &DMatrix<f32>,
+    depths: &[f32],
+    rseed: u64,
+) -> Vec<(u64, u64, f32)> {
+    let d = logits_dn.nrows();
+    depths
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(j, &depth_j)| {
+            let mut rng = StdRng::seed_from_u64(rseed.wrapping_add(j as u64));
+            let col = logits_dn.column(j);
+            let maxv = col.max();
+            let denom: f32 = (0..d)
+                .map(|f| (col[f] - maxv).exp())
+                .sum::<f32>()
+                .max(1e-30);
+            let mut out = Vec::new();
+            for f in 0..d {
+                let rate = depth_j * (col[f] - maxv).exp() / denom;
+                if rate > 1e-6 {
+                    let count = sample_poisson_safe(rate, &mut rng);
+                    if count > 0.0 {
+                        out.push((f as u64, j as u64, count));
+                    }
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// One `Poisson(rate)` draw; 0 for a rate the distribution rejects
+/// (non-positive or non-finite).
+fn sample_poisson_safe(rate: f32, rng: &mut impl Rng) -> f32 {
+    Poisson::new(rate as f64)
+        .map(|d| d.sample(rng) as f32)
+        .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A high rate is still a random draw: it varies between seeds and its
+    /// spread is Poisson (variance ≈ mean), not a rounded constant.
+    #[test]
+    fn high_rates_keep_poisson_noise() {
+        let rate = 2000.0_f32;
+        let mut rng = StdRng::seed_from_u64(1);
+        let draws: Vec<f64> = (0..2000)
+            .map(|_| sample_poisson_safe(rate, &mut rng) as f64)
+            .collect();
+        let mean = draws.iter().sum::<f64>() / draws.len() as f64;
+        let var = draws.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / draws.len() as f64;
+        assert!((mean - rate as f64).abs() < 10.0, "mean {mean}");
+        assert!((0.7..1.3).contains(&(var / rate as f64)), "variance {var}");
+    }
 }
